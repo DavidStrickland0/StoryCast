@@ -19,6 +19,7 @@ from prepare_audio_text import prepare_chapter
 from spoken_text import has_spoken_content
 from pronunciations import load_pronunciations, pronunciation_fingerprint
 from chat_label_recovery import recover_chat_labels
+from review_policy import refine_transcript_warnings
 from context_pronunciations import prepare_context_pronunciations, digest as context_digest
 
 SYNTHESIS_RESULT_PREFIX = "__STORYCAST_SYNTHESIS_RESULT__"
@@ -1433,6 +1434,7 @@ def optional_ambience(report, run_manifest_path, mastered_audio, action):
     report.pop("ambienceWarnings", None)
     report.pop("ambienceAudioPath", None)
     report.pop("ambienceReportPath", None)
+    narration_review = report.get("reviewRequired", False)
     try:
         audio = action()
     except Exception as error:
@@ -1441,8 +1443,10 @@ def optional_ambience(report, run_manifest_path, mastered_audio, action):
         report.pop("ambienceReportPath", None)
         report.setdefault("stageCheckpoints", {}).pop("ambience", None)
         print(f"Warning: ambience failed: {error}. Continuing with verified narration.", flush=True)
+        report["reviewRequired"] = narration_review
         write_run_manifest(run_manifest_path, report)
         return mastered_audio
+    report["reviewRequired"] = narration_review
     report["ambienceEnabled"] = True
     write_run_manifest(run_manifest_path, report)
     return audio
@@ -1926,8 +1930,14 @@ def main() -> int:
         mastered_result = load_json(mastered_verification_path)
         if mastered_result["status"] == "fail" and not args.allow_review:
             raise RuntimeError("Mastered audio verification failed; final audio is incomplete or incorrect.")
+        verification_result = load_json(verification_path)
+        if refine_transcript_warnings(verification_result, load_pronunciations(book)):
+            write_json_atomic(verification_path, verification_result)
+            for output in report.get('stageCheckpoints', {}).get('segmentVerification', {}).get('outputs', []):
+                if output['path'].replace('\\', '/').endswith('/verification.json'):
+                    output['sha256'] = hashlib.sha256(verification_path.read_bytes()).hexdigest()
         report["reviewRequired"] = (mastered_result["status"] != "pass" or any(
-            item["status"] != "pass" for item in load_json(verification_path).get("chunks", load_json(verification_path)["segments"])
+            item["status"] != "pass" for item in verification_result.get("chunks", verification_result.get("segments", []))
         ))
         dialogue_review_path = book / "production/dialogue-review" / f"{args.chapter}.json"
         dialogue_review = load_json(dialogue_review_path) if dialogue_review_path.is_file() else {}
@@ -1977,7 +1987,7 @@ def main() -> int:
                 report["ambienceAudioPath"] = str(ambience_audio)
                 report["ambienceReportPath"] = str(ambience_report)
                 report["ambienceWarnings"] = load_json(ambience_report).get("warnings", [])
-                report["reviewRequired"] |= bool(report["ambienceWarnings"])
+                # Optional ambience diagnostics do not require listener review.
 
                 return ambience_audio
             export_audio = optional_ambience(report, run_manifest_path, mastered_audio, create_ambience_mix)

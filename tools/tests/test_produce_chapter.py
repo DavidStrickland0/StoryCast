@@ -22,6 +22,19 @@ import produce_chapter
 
 
 class OptionalAmbienceTests(unittest.TestCase):
+    def test_ambience_cannot_add_or_clear_narration_review(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for required in (False, True):
+                report = {"reviewRequired": required}
+                def mix():
+                    report["ambienceWarnings"] = ["Optional cue omitted"]
+                    report["reviewRequired"] = not required
+                    return root / "mixed.wav"
+                produce_chapter.optional_ambience(report, root / "run.json", root / "mastered.wav", mix)
+                self.assertEqual(required, report["reviewRequired"])
+                self.assertEqual(["Optional cue omitted"], report["ambienceWarnings"])
+
     def test_failure_exports_clean_narration_and_persists_error(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

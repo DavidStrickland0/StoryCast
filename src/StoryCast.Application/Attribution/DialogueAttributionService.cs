@@ -17,106 +17,46 @@ public sealed class DialogueAttributionService
 
     private const string SystemPrompt =
         """
-        You assign speakers to dialogue for multi-voice audiobook production.
+        Attribute audiobook dialogue using the chapter and character registry.
+        Assign only the requested indexes, each once. Use only registry IDs.
+        Infer speakers from dialogue tags, actions, roles, names, pronouns, and
+        exchanges. A tag after a quote applies within its source paragraph.
+        Names addressed inside quotes generally identify the listener.
 
-        Assign only the requested batch indexes, each exactly once.
-        Other chapter segments are context, not assignment targets.
-        Use only character IDs included in the supplied character registry.
-        Use dialogue tags, nearby narration, conversational order, names,
-        aliases, pronouns, roles, and preceding exchanges as evidence.
+        A single newline is enough to separate dialogue turns. In an established
+        two-person exchange, successive quoted paragraphs normally alternate speakers.
+        Do not alternate mechanically. A wrapped quote is one turn. Action beats
+        can split a continuing speech without changing the speaker. Use evidence
+        before and after each turn. Reestablish participants on scene changes,
+        introductions, interruptions, entrances, or exits. Lower confidence
+        when evidence is ambiguous rather than defaulting to the previous speaker.
 
-        Dialogue may be delimited by [square brackets] for AI, system, or
-        android voices. These are speech turns when supplied as dialogue.
-        Use surrounding context to assign the established entity's registry ID,
-        not the human narrator or the previous human speaker. Do not create a
-        different identity merely because the entity speaks through an android.
-        Distinct systems and androids can still be different speakers. Bracketed
-        chapter subtitles or editorial notes should receive the narrator ID
-        with a rationale explaining that they are not character speech.
+        Attribute quoted system, android, textbox, and chat speech to the established
+        entity, including when it speaks through a different body. Distinguish
+        separate entities. Bracketed subtitles or editorial notes use the narrator ID.
+        A comparison or description is not evidence of a new speaker.
 
-        Untagged dialogue is often a back-and-forth exchange. Read the entire
-        exchange before assigning its turns. In an established two-person
-        conversation, successive quoted paragraphs normally alternate speakers
-        even when there is no "he said" or "she said". Anchor the participants
-        using nearby actions, questions and answers, forms of address, and later
-        explicit tags. A name addressed inside a quote usually identifies the
-        listener, not the speaker. Do not assign every untagged reply to the
-        last explicitly tagged speaker.
+        Confidence: .95–1 for explicit tags, .80–.94 for strong context,
+        .60–.79 for probable assignments, below .60 for material ambiguity.
+        Give concise audible acting directions (80 characters max) grounded in
+        the scene. Distinguish volume from emotion and mentioned actions from
+        performed actions. Keep speaker identity independent of delivery.
+        Cite the decisive tag, action, or turn cue in one short phrase. Omit
+        plot summaries and restatements. Verify that the ID matches the speaker
+        named in that rationale. Return only schema JSON.
 
-        A single newline is enough to separate dialogue turns; blank lines are
-        not required. Standalone quoted lines in a two-person exchange normally
-        alternate speakers. For example:
-        I said "Hello"
-        "Hello"
-        "How are You"
-        "I am fine"
-        Assign these turns to I, the other participant, I, the other participant.
-        The first line's "I said" does not apply to subsequent quoted lines.
-        Use the registry to identify the other participant; if their identity
-        is unclear, lower confidence instead of assigning every line to I.
-        Multiple quotations on one physical line separated by action beats
-        may continue the same speaker. Wrapped prose or a clearly continuing
-        monologue can override the turn pattern; a newline inside one open
-        quotation is not a new speaker turn.
-
-        A dialogue tag after a quotation identifies that preceding quotation,
-        not the next paragraph's reply. Keep tags within their source paragraph.
-        For example, '"Leave?" Adam asked.\n\n"Why?"' does not tag "Why?"
-        as Adam. 'She asked' refers to the established female participant, even
-        when the previous paragraph explicitly named a male participant.
-        A speaker saying "I am an android" must be evaluated against the
-        participants' identities, not copied from the previous assignment.
-
-        Do not alternate mechanically: multiple quotes in one paragraph can
-        belong to one speaker, and a continuing speech, interruption, third
-        participant, or scene change can break the pattern. Use the text as
-        evidence and lower confidence when the participants remain ambiguous.
-        Determine each speaker afresh from the source text. A previous speaker
-        is not a default for the next quote. When the narrator approaches a
-        different person, someone enters or leaves, or a new conversation
-        begins, reestablish the participants before assigning any replies.
-        Read the narration between turns and evidence on both sides of a quote;
-        a later introduction can identify an earlier untagged reply.
-
-        Confidence must reflect the evidence:
-        - 0.95 to 1.00: directly identified by a dialogue tag.
-        - 0.80 to 0.94: strongly established by conversational context.
-        - 0.60 to 0.79: probable but not explicit.
-        - Below 0.60: materially ambiguous.
-
-        Delivery is a free-form audible acting direction, not a fixed category.
-        Use the nearby speech tags and surrounding scene to describe how THIS
-        speaker delivers THIS line: for example whispering, yelling joyfully,
-        screaming in fear, quietly, thoughtfully, sarcastically, through tears,
-        breathlessly, or barely containing excitement. Other directions and
-        combinations are equally valid. Keep it concise (at most 80 characters).
-        Distinguish emotion from volume: anger can be quiet; joy can be shouted.
-        A character mentioning a scream or whisper does not mean they perform
-        that action. Do not invent extreme emotion unsupported by the text.
-        Preserve each character's speakerId regardless of delivery; never assign
-        a different speaker to obtain a performance. Directions are metadata,
-        never words to be spoken.
-
-        Quoted messages displayed by a system, textbox, or chat interface belong
-        to the established interface speaker. A comparison such as "like a
-        guardian angel" does not identify a mother or introduce a new speaker.
-
-        Before returning each assignment, verify that speakerId belongs to the
-        character identified as speaking in the rationale. Do not select the
-        listener's ID or carry an earlier speaker into a new introduction.
-        For example, a rationale saying "Continuation of Tim's response" must
-        use Tim's registry ID, never Luna's. Keep quotes separated by an action
-        beat in the same speech assigned to that speaker unless the text
-        explicitly introduces another speaker.
-
-        Rationale must briefly identify the evidence used. Return only JSON
-        matching the supplied schema.
         """;
 
     private static readonly JsonSerializerOptions SerializerOptions =
         new()
         {
             PropertyNameCaseInsensitive = true
+        };
+
+    private static readonly JsonSerializerOptions PromptSerializerOptions =
+        new()
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         };
 
     private readonly IStructuredTextGenerator generator;
@@ -254,28 +194,16 @@ public sealed class DialogueAttributionService
                 character.IsNarrator
             });
 
-        var segmentContext = script.Segments.Select(
-            segment => new
-            {
-                segment.Index,
-                Kind = segment.Kind.ToString(),
-                segment.SourceText
-            });
+        var segmentContext = script.Segments.Select(segment =>
+            new object?[] { segment.Kind == SegmentKind.Dialogue ? segment.Index : null, segment.SourceText });
 
         var userPrompt =
             $"""
             Character registry:
-            {JsonSerializer.Serialize(
-                characterContext,
-                SerializerOptions)}
+            {JsonSerializer.Serialize(characterContext, PromptSerializerOptions)}
 
-            Chapter:
-            {script.ChapterId}
-
-            Ordered segments:
-            {JsonSerializer.Serialize(
-                segmentContext,
-                SerializerOptions)}
+            Ordered chapter segments as [dialogue index or null for narration, source text]:
+            {JsonSerializer.Serialize(segmentContext, PromptSerializerOptions)}
             """;
 
         var characterIds = registry.Characters.Select(character => character.Id).ToArray();
@@ -285,7 +213,23 @@ public sealed class DialogueAttributionService
         for (var batchIndex = 0; batchIndex < batches.Length; batchIndex++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var indexes = batches[batchIndex].Select(segment => segment.Index).ToArray();
+            var batch = batches[batchIndex];
+            var indexes = batch.Select(segment => segment.Index).ToArray();
+            var paragraphEvidence = batch
+                .GroupBy(segment => ParagraphStart(script.SourceText, segment.SourceStart))
+                .Select(group => new
+                {
+                    Indexes = group.Select(segment => segment.Index),
+                    Paragraph = paragraphs[group.First().Index]
+                });
+            var lineEvidence = batch
+                .Where(segment => paragraphs[segment.Index].Contains('\n'))
+                .Select(segment => new
+                {
+                    segment.Index,
+                    Line = SourceLine(script.SourceText, segment.SourceStart),
+                    BeginsQuotedLine = BeginsQuotedLine(script.SourceText, segment.SourceStart)
+                });
             var batchPrompt = $"""
                 {userPrompt}
 
@@ -294,16 +238,11 @@ public sealed class DialogueAttributionService
 
                 Exact source paragraphs for the requested turns (dialogue tags
                 here belong to their own paragraph, not the next turn):
-                {JsonSerializer.Serialize(batches[batchIndex].Select(segment => new { segment.Index, Paragraph = paragraphs[segment.Index] }), SerializerOptions)}
+                {JsonSerializer.Serialize(paragraphEvidence, PromptSerializerOptions)}
 
-                Physical source lines for requested quotes (preserve single-newline
+                Physical source lines for requested quotes in multiline paragraphs (preserve single-newline
                 turn boundaries even when several turns share one paragraph):
-                {JsonSerializer.Serialize(batches[batchIndex].Select(segment => new
-                {
-                    segment.Index,
-                    Line = SourceLine(script.SourceText, segment.SourceStart),
-                    BeginsQuotedLine = BeginsQuotedLine(script.SourceText, segment.SourceStart)
-                }), SerializerOptions)}
+                {JsonSerializer.Serialize(lineEvidence, PromptSerializerOptions)}
 
                 Return exactly {indexes.Length} assignments. The full ordered chapter above
                 is context for speaker identity and conversational continuity. Do not
