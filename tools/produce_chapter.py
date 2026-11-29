@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -36,6 +37,9 @@ class PersistentVerificationRunner:
         self.models = VerificationModels()
 
     def run(self, name, arguments, allowed_exit_codes=(0,)):
+        if os.environ.get('STORYCAST_DEVICE', '').lower() == 'cpu':
+            self.close()
+            return run_stage(name, arguments, allowed_exit_codes=allowed_exit_codes)
         import verify_chapter_probe
         print(f"\n===== {name} =====", flush=True)
         code = verify_chapter_probe.main(arguments[2:], model_cache=self.models)
@@ -105,6 +109,8 @@ class PersistentSynthesisWorker:
                         f"{name} failed with exit code {exit_code}."
                     )
 
+                if os.environ.get('STORYCAST_DEVICE', '').lower() == 'cpu':
+                    self.close()
                 return exit_code
 
             print(line, end="", flush=True)

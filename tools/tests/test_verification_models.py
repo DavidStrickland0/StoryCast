@@ -1,5 +1,6 @@
 import sys
 import io
+import os
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,24 @@ from produce_chapter import PersistentVerificationRunner, PersistentSynthesisWor
 
 
 class VerificationModelsTests(unittest.TestCase):
+    def test_cpu_synthesis_exits_after_a_completed_request(self):
+        worker = PersistentSynthesisWorker.__new__(PersistentSynthesisWorker)
+        worker.before_run = None
+        worker.close = Mock()
+        worker.process = SimpleNamespace(poll=lambda: None, stdin=io.StringIO(), stdout=io.StringIO(
+            SYNTHESIS_RESULT_PREFIX + '{"ok": true, "exitCode": 0}\n'))
+        with patch.dict(os.environ, {'STORYCAST_DEVICE': 'cpu'}):
+            self.assertEqual(0, worker.run('synthesize', ['python', 'synthesis.py', 'book']))
+        worker.close.assert_called_once()
+
+    def test_cpu_verification_runs_in_a_short_lived_process(self):
+        runner = PersistentVerificationRunner()
+        args = ['python', 'verify_chapter_probe.py', 'chapter.json']
+        with patch.dict(os.environ, {'STORYCAST_DEVICE': 'cpu'}), \
+             patch('produce_chapter.run_stage', return_value=2) as stage:
+            self.assertEqual(2, runner.run('verify', args, allowed_exit_codes=(0, 2)))
+            stage.assert_called_once_with('verify', args, allowed_exit_codes=(0, 2))
+
     def test_synthesis_releases_verifiers_before_sending_retry(self):
         worker = PersistentSynthesisWorker.__new__(PersistentSynthesisWorker)
         stream = io.StringIO()
