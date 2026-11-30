@@ -302,6 +302,7 @@ internal static class IncrementalProductionCommands
                         target.ChapterId,
                         "--worker-image", workerImage,
                         "--whisper-model", whisperModel,
+                        .. (args.Contains("--character-continuity", StringComparer.OrdinalIgnoreCase) ? new[] { "--character-continuity" } : Array.Empty<string>()),
                         .. (args.Contains("--auto-voices", StringComparer.OrdinalIgnoreCase) ? new[] { "--auto-voices" } : Array.Empty<string>()),
                         .. (args.Contains("--no-auto-voices", StringComparer.OrdinalIgnoreCase) ? new[] { "--no-auto-voices" } : Array.Empty<string>()),
                         .. (GetOptionValue(args, "--voiceforge") is { } forgePath ? new[] { "--voiceforge", forgePath } : Array.Empty<string>()),
