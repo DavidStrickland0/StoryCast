@@ -7,6 +7,12 @@ using StoryCast.Infrastructure.Voices;
 using StoryCast.Ollama;
 using StoryCast.Infrastructure.Production;
 using StoryCast.Application.Preparation;
+using StoryCast.Application.Attribution;
+using StoryCast.Application.TextGeneration;
+using StoryCast.Domain.Books;
+using StoryCast.Domain.Characters;
+using StoryCast.Domain.Production;
+using System.Text.Json;
 
 internal static class CastingCommands
 {
@@ -60,7 +66,9 @@ internal static class CastingCommands
                 GetOptionValue(args, "--voiceforge") ?? AudioGenerationSettings.VoiceForgeRoot(bookPath),
                 GetOptionValue(args, "--voiceforge-image") ?? AudioGenerationSettings.String(bookPath, "voiceForgeImage") ?? "voiceforge-design:dev",
                 GetOptionValue(args, "--worker-image") ?? "storycast-worker:dev",
-                GetOptionValue(args, "--whisper-model") ?? "small.en");
+                GetOptionValue(args, "--whisper-model") ?? "small.en",
+                args.Contains("--character-continuity", StringComparer.OrdinalIgnoreCase),
+                args.Contains("--presentation-review-only", StringComparer.OrdinalIgnoreCase));
         }
         catch (ArgumentException exception)
         {
@@ -74,7 +82,8 @@ internal static class CastingCommands
         string libraryPath,
         string model,
         string ollamaUrl,
-        string? chapterId, bool autoVoices, string voiceForge, string voiceForgeImage, string workerImage, string whisper)
+        string? chapterId, bool autoVoices, string voiceForge, string voiceForgeImage, string workerImage, string whisper,
+        bool characterContinuity, bool presentationReviewOnly)
     {
         try
         {
@@ -136,10 +145,15 @@ internal static class CastingCommands
                 var chapter = book.Manuscript.Chapters.Single(chapter => chapter.Id == chapterId);
                 if (!string.Equals(artifact.SourceSha256, new ChapterTextPreparer().Prepare(chapter).SourceSha256, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Current chapter attribution is stale; repeat attribution before casting.");
+                if (characterContinuity)
+                    artifact = await ReviewSpeakingCharactersAsync(book, artifact, generator);
+                if (presentationReviewOnly)
+                    return 0;
                 requiredSpeakers = artifact.Script.Segments.Select(segment => segment.SpeakerId).Append("narrator").ToHashSet(StringComparer.OrdinalIgnoreCase);
             }
             await VoiceForgeProvisioning.EnsureAsync(book, libraryPath, verifiedVoiceLibrary, requiredSpeakers, chapterId,
-                Path.Combine(voiceForge, "generate_candidate.py"), voiceForgeImage, workerImage, whisper, ollamaUrl, model, autoVoices);
+                Path.Combine(voiceForge, "generate_candidate.py"), voiceForgeImage, workerImage, whisper, ollamaUrl, model, autoVoices,
+                characterContinuity);
             if (chapterId is not null)
             {
                 usage = await VoiceUsageContext.LoadAsync(book, chapterId,
@@ -184,6 +198,88 @@ internal static class CastingCommands
 
             return 1;
         }
+    }
+
+    internal sealed record PresentationReview(string SourceSha256, string[] Characters, Dictionary<string, string>? Inferences);
+
+    private static async Task<ChapterProductionArtifact> ReviewSpeakingCharactersAsync(BookProject book,
+        ChapterProductionArtifact artifact, IStructuredTextGenerator generator)
+    {
+        var registryStore = new FileSystemCharacterRegistryStore();
+        var registry = await registryStore.LoadAsync(book) ?? throw new InvalidDataException("Discover characters before reviewing voices.");
+        var production = Path.Combine(book.RootPath, "production");
+        var redirectsPath = Path.Combine(production, "character-redirects.json");
+        if (File.Exists(redirectsPath))
+        {
+            var redirects = JsonSerializer.Deserialize<Dictionary<string, string>>(await File.ReadAllTextAsync(redirectsPath))
+                ?? throw new InvalidDataException("Missing character redirects.");
+            var known = registry.Characters.Select(character => character.Id).ToHashSet(StringComparer.Ordinal);
+            if (redirects.Values.Any(target => !known.Contains(target) || redirects.ContainsKey(target)))
+                throw new InvalidDataException("Character redirects must point directly to a canonical, registered character.");
+            var original = artifact.Script;
+            if (original.Segments.Any(segment => segment.Kind == SegmentKind.Dialogue && redirects.ContainsKey(segment.SpeakerId)))
+            {
+                artifact = new ChapterProductionArtifact
+                {
+                    SchemaVersion = artifact.SchemaVersion, BookId = artifact.BookId,
+                    SourceSha256 = artifact.SourceSha256, PreparationVersion = artifact.PreparationVersion,
+                    Script = new ChapterProductionScript
+                    {
+                        ChapterId = original.ChapterId, SourceText = original.SourceText,
+                        Segments = original.Segments.Select(segment =>
+                            segment.Kind == SegmentKind.Dialogue && redirects.TryGetValue(segment.SpeakerId, out var canonical)
+                                ? new ProductionSegment
+                                {
+                                    Index = segment.Index, SourceStart = segment.SourceStart, SourceLength = segment.SourceLength,
+                                    SourceText = segment.SourceText, SpeakerId = canonical, Kind = segment.Kind,
+                                    Delivery = segment.Delivery, AttributionConfidence = segment.AttributionConfidence,
+                                    AttributionRationale = segment.AttributionRationale
+                                } : segment).ToArray()
+                    }
+                };
+                await new FileSystemProductionScriptStore().SaveAsync(book, artifact);
+            }
+        }
+
+        var speakers = artifact.Script.Segments.Where(segment => segment.Kind == SegmentKind.Dialogue)
+            .Select(segment => segment.SpeakerId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var reviewPath = Path.Combine(production, "presentation-review", artifact.Script.ChapterId + ".json");
+        var cached = File.Exists(reviewPath)
+            ? JsonSerializer.Deserialize<PresentationReview>(await File.ReadAllTextAsync(reviewPath))
+            : null;
+        var checkedIds = cached?.SourceSha256 == artifact.SourceSha256
+            ? cached.Characters.ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unresolved = registry.Characters.Where(character => character.VoicePresentation == "unspecified" &&
+            speakers.Contains(character.Id) && !checkedIds.Contains(character.Id)).ToArray();
+        if (unresolved.Length == 0) return artifact;
+
+        var results = await new CharacterPresentationVerifier(generator).VerifyWithEvidenceAsync(artifact.Script.SourceText, unresolved);
+        var confirmed = unresolved.Where(character => results[character.Id].Presentation != "unspecified")
+            .Select(character => new CharacterProfile
+            {
+                Id = character.Id, DisplayName = character.DisplayName, Aliases = character.Aliases,
+                Description = character.Description, VoiceTraits = character.VoiceTraits,
+                VoicePresentation = results[character.Id].Presentation, VoicePresentationEvidence = results[character.Id].Evidence,
+                IsNamed = character.IsNamed, IsNarrator = character.IsNarrator, Importance = character.Importance
+            }).ToArray();
+        if (confirmed.Length > 0)
+            await registryStore.SaveAsync(book, new CharacterRegistryMerger().Merge(registry, book.Id,
+                artifact.Script.ChapterId, artifact.SourceSha256, confirmed));
+        checkedIds.UnionWith(unresolved.Select(character => character.Id));
+        Directory.CreateDirectory(Path.GetDirectoryName(reviewPath)!);
+        var temporary = reviewPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var inferences = cached?.SourceSha256 == artifact.SourceSha256 && cached.Inferences is not null
+            ? cached.Inferences : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var character in unresolved)
+        {
+            var inference = results[character.Id].InferredPresentation;
+            if (inference == "unspecified") inferences.Remove(character.Id);
+            else inferences[character.Id] = inference;
+        }
+        await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(new PresentationReview(artifact.SourceSha256, checkedIds.ToArray(), inferences)));
+        File.Move(temporary, reviewPath, overwrite: true);
+        return artifact;
     }
 
     private static string? GetOptionValue(

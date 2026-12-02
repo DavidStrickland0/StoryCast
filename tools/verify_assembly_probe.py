@@ -9,6 +9,33 @@ from datetime import datetime, timezone
 from pathlib import Path
 from worker_device import whisper_options
 
+
+class FloatWaveReader:
+    """Expose native float WAV samples without lossy PCM conversion."""
+    def __init__(self, path):
+        import soundfile
+        self.file = soundfile.SoundFile(str(path))
+        if self.file.format not in ('WAV', 'WAVEX', 'RF64') or self.file.subtype not in ('FLOAT', 'DOUBLE'):
+            self.file.close()
+            raise wave.Error('Unsupported WAV encoding.')
+
+    def __enter__(self): return self
+    def __exit__(self, *args): self.file.close()
+    def getnchannels(self): return self.file.channels
+    def getsampwidth(self): return 4 if self.file.subtype == 'FLOAT' else 8
+    def getframerate(self): return self.file.samplerate
+    def getcomptype(self): return self.file.subtype
+    def getnframes(self): return self.file.frames
+    def readframes(self, frames):
+        return bytes(self.file.buffer_read(frames, dtype='float32' if self.file.subtype == 'FLOAT' else 'float64'))
+
+
+def open_wave(path):
+    try:
+        return wave.open(str(path), 'rb')
+    except wave.Error:
+        return FloatWaveReader(path)
+
 from faster_whisper import WhisperModel
 from spoken_text import normalize_spoken_text
 from pronunciations import canonicalize_transcription, find_book_root, load_pronunciations
@@ -54,14 +81,14 @@ def verify_segment_chunks(segment: dict, result: dict, allow_review: bool = Fals
     indexes = [item["index"] for item in chunks]
     if len(set(indexes)) != len(indexes) or set(results) != set(indexes):
         raise ValueError("Chunk verification coverage is stale or duplicated.")
-    with wave.open(segment["audioPath"], "rb") as output:
+    with open_wave(segment["audioPath"]) as output:
         fmt = (output.getnchannels(), output.getsampwidth(), output.getframerate(), output.getcomptype())
         frame_bytes = fmt[0] * fmt[1]
         for position, chunk in enumerate(chunks):
             verified = results[chunk["index"]]
             if verified["status"] not in (("pass", "review", "fail") if allow_review else ("pass",)) or verification_text(verified["expectedText"]) != verification_text(chunk["sourceText"]):
                 raise ValueError("Chunk is unverified or its text has changed.")
-            with wave.open(chunk["audioPath"], "rb") as source:
+            with open_wave(chunk["audioPath"]) as source:
                 if (source.getnchannels(), source.getsampwidth(), source.getframerate(), source.getcomptype()) != fmt:
                     raise ValueError("Chunk PCM format differs from segment.")
                 while data := source.readframes(65536):
@@ -98,9 +125,9 @@ def verify_assembly_integrity(assembly: dict, chapter: dict, verification: dict,
     if not math.isfinite(pause) or pause < 0:
         raise ValueError("Invalid assembly pause.")
     digests = []
-    with wave.open(str(audio_path), "rb") as output:
+    with open_wave(audio_path) as output:
         fmt = (output.getnchannels(), output.getsampwidth(), output.getframerate(), output.getcomptype())
-        if fmt[3] != "NONE" or (fmt[0], fmt[2]) != (assembly["channels"], assembly["sampleRate"]):
+        if fmt[3] not in ("NONE", "FLOAT", "DOUBLE") or (fmt[0], fmt[2]) != (assembly["channels"], assembly["sampleRate"]):
             raise ValueError("Assembly audio format differs from its manifest.")
         frame_bytes = fmt[0] * fmt[1]
         for position, segment in enumerate(segments):
@@ -111,7 +138,7 @@ def verify_assembly_integrity(assembly: dict, chapter: dict, verification: dict,
             if result.get("expectedText") != expected:
                 raise ValueError(f"Segment {segment['index']} verification text is stale.")
             verify_segment_chunks(segment, result, allow_review)
-            with wave.open(str(Path(segment["audioPath"])), "rb") as source:
+            with open_wave(segment["audioPath"]) as source:
                 if (source.getnchannels(), source.getsampwidth(), source.getframerate(), source.getcomptype()) != fmt:
                     raise ValueError("Incompatible segment PCM format.")
                 digest = hashlib.sha256()

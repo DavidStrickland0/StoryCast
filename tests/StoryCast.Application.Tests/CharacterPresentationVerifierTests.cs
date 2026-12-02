@@ -89,6 +89,48 @@ public sealed class CharacterPresentationVerifierTests
         Assert.Contains("Rejected evidence", generator.Prompt);
     }
 
+    [Theory]
+    [InlineData("Aerin", "Raven moved forward as for Aerin, she was left coughing.", "The clause after as for names Aerin as the referent of she.")]
+    [InlineData("Aphrodite", "Raven stood before the goddess of bounty.", "The title goddess of bounty identifies Aphrodite in this scene.")]
+    [InlineData("Girl-01", "The injured girl expressed her gratitude.", "The injured girl is the speaker described in the character profile.")]
+    [InlineData("Elf Woman", "Her party member, another elven woman dressed in a sundress, giggled.", "The appositive identifies the party member as an elven woman.")]
+    public async Task AcceptsContextualEvidenceWithAnExactSourceQuote(string name, string text, string explanation)
+    {
+        var generator = new Generator(JsonSerializer.Serialize(new { characters = new[] {
+            new { id = "role", presentation = "female", evidence = new[] { text }, referenceExplanation = explanation } } }));
+        var result = await new CharacterPresentationVerifier(generator).VerifyWithEvidenceAsync(text,
+            [new() { Id = "role", DisplayName = name }]);
+        Assert.Equal("female", result["role"].Presentation);
+        Assert.Equal(text, Assert.Single(result["role"].Evidence));
+    }
+
+    [Fact]
+    public async Task RejectsFabricatedQuoteEvenWithAContextualExplanation()
+    {
+        var generator = new Generator("""
+            {"characters":[{"id":"maren","presentation":"female","evidence":["Maren lifted her hammer."],
+            "referenceExplanation":"The possessive her refers to Maren."}]}
+            """);
+        var result = await new CharacterPresentationVerifier(generator).VerifyWithEvidenceAsync(
+            "Maren lifted the hammer.", [new() { Id = "maren", DisplayName = "Maren" }]);
+        Assert.Equal("unspecified", result["maren"].Presentation);
+        Assert.Empty(result["maren"].Evidence);
+    }
+
+    [Fact]
+    public async Task KeepsIncidentalPresentationSeparateFromConfirmedEvidence()
+    {
+        var generator = new Generator("""
+            {"characters":[{"id":"maid","presentation":"unspecified","inferredPresentation":"female",
+            "referenceExplanation":"","evidence":[]}]}
+            """);
+        var result = await new CharacterPresentationVerifier(generator).VerifyWithEvidenceAsync(
+            "The maid knocked.", [new() { Id = "maid", DisplayName = "Maid" }]);
+        Assert.Equal("unspecified", result["maid"].Presentation);
+        Assert.Equal("female", result["maid"].InferredPresentation);
+        Assert.Empty(result["maid"].Evidence);
+    }
+
     private sealed class Generator(params string[] responses) : IStructuredTextGenerator
     {
         public int Calls { get; private set; }

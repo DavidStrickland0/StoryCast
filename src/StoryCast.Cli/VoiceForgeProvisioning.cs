@@ -38,14 +38,16 @@ internal static class VoiceForgeProvisioning
         return roles;
     }
 
-    internal static IReadOnlyList<CharacterProfile> RolesNeedingVoices(IReadOnlyList<CharacterProfile> roles, IReadOnlyList<CastingAssignment> assignments, IReadOnlyList<VoiceProfile> voices)
+    internal static IReadOnlyList<CharacterProfile> RolesNeedingVoices(IReadOnlyList<CharacterProfile> roles, IReadOnlyList<CastingAssignment> assignments, IReadOnlyList<VoiceProfile> voices, bool characterContinuity = false)
     {
         var byVoice = voices.ToDictionary(voice => voice.Id, StringComparer.OrdinalIgnoreCase);
         return roles.Where(role => {
             var assigned = assignments.SingleOrDefault(item => item.CharacterId.Equals(role.Id, StringComparison.OrdinalIgnoreCase));
             var matches = assigned is not null && byVoice.TryGetValue(assigned.VoiceId, out var voice) &&
-                (AttributesMatch(role, voice) || (assigned.UsesNarratorFallback && role.Id != "narrator" &&
-                    assignments.Any(item => item.CharacterId == "narrator" && item.VoiceId == assigned.VoiceId)));
+                (assigned.UsesNarratorFallback
+                    ? role.Id != "narrator" && (!characterContinuity || role.VoicePresentation == "unspecified") &&
+                        assignments.Any(item => item.CharacterId == "narrator" && item.VoiceId == assigned.VoiceId)
+                    : (characterContinuity && role.Id == "narrator") || AttributesMatch(role, voice));
             if (!matches && assigned?.IsLocked == true) throw new InvalidDataException($"Locked casting for '{role.Id}' does not match required attributes. Unlock that assignment to recast it.");
             return !matches;
         }).ToArray();
@@ -53,7 +55,7 @@ internal static class VoiceForgeProvisioning
 
     internal static async Task EnsureAsync(BookProject book, string library, IVerifiedVoiceLibrary verifiedLibrary,
         IReadOnlySet<string>? requiredSpeakers, string? chapterId, string script, string image, string workerImage, string whisper,
-        string ollamaUrl, string model, bool allowGeneration = true)
+        string ollamaUrl, string model, bool allowGeneration = true, bool characterContinuity = false)
     {
         library = Path.GetFullPath(library);
         var store = new FileSystemCastingPlanStore();
@@ -67,26 +69,46 @@ internal static class VoiceForgeProvisioning
             try { voices = await verifiedLibrary.LoadAsync(library); }
             catch (InvalidDataException error) when (error.Message == "No voices passed speech verification.") { }
         }
-        var roles = RolesNeedingVoices(RequiredRoles(registry, requiredSpeakers), assignments, voices);
-        if (roles.Count == 0) return;
+        var narratorAssignment = assignments.SingleOrDefault(assignment => assignment.CharacterId == "narrator");
+        if (characterContinuity && narratorAssignment is not null &&
+            !voices.Any(voice => voice.Id == narratorAssignment.VoiceId))
+            throw new InvalidDataException($"The existing narrator voice '{narratorAssignment.VoiceId}' is unavailable.");
+        var inferencePath = Path.Combine(book.RootPath, "production", "presentation-review", chapterId + ".json");
+        var inferences = characterContinuity && chapterId is not null && File.Exists(inferencePath)
+            ? JsonSerializer.Deserialize<CastingCommands.PresentationReview>(await File.ReadAllTextAsync(inferencePath))?.Inferences
+            : null;
+        var required = RequiredRoles(registry, requiredSpeakers);
+        var missing = RolesNeedingVoices(required, assignments, voices, characterContinuity).Select(role => role.Id).ToHashSet();
+        var roles = required.Where(role => missing.Contains(role.Id) ||
+            role.VoicePresentation == "unspecified" && inferences?.ContainsKey(role.Id) == true &&
+            assignments.Any(assignment => assignment.CharacterId == role.Id && assignment.UsesNarratorFallback &&
+                !assignment.IsLocked)).ToArray();
+        if (roles.Length == 0) return;
         if (!allowGeneration) throw new InvalidDataException($"Matching attributed voices required for: {string.Join(", ", roles.Select(role => role.Id))}. Automatic provisioning is disabled.");
         var root = Path.Combine(book.RootPath, "production", "voiceforge");
         Directory.CreateDirectory(root);
-        await WriteJsonAsync(Path.Combine(root, "casting-request.json"), new { bookId = book.Id, chapterId,
-            roles = roles.Select(role => new { roleId = role.Id, displayName = role.DisplayName,
+        var briefs = roles.ToDictionary(role => role.Id, role => new { roleId = role.Id, displayName = role.DisplayName,
                 description = string.IsNullOrWhiteSpace(role.Description) ? $"A clear, natural voice for {role.DisplayName}." : role.Description,
-                presentation = role.VoicePresentation, qualities = role.VoiceTraits, accent = "", age = "" }) });
+                presentation = role.VoicePresentation, qualities = role.VoiceTraits, accent = "", age = "" });
+        await WriteJsonAsync(Path.Combine(root, "casting-request.json"), new { bookId = book.Id, chapterId, roles = briefs.Values });
         var reserved = assignments.Concat(plan?.RetiredAssignments ?? []).Select(item => item.VoiceId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var replacements = new List<CastingAssignment>();
         foreach (var role in roles.OrderByDescending(role => role.Id == "narrator").ThenByDescending(role => role.VoiceTraits.Count))
         {
             var fallback = false;
-            var match = voices.FirstOrDefault(voice => !reserved.Contains(voice.Id) && AttributesMatch(role, voice));
+            var inferred = role.VoicePresentation == "unspecified" ? inferences?.GetValueOrDefault(role.Id) : null;
+            var deferUnresolved = characterContinuity && role.Id != "narrator" &&
+                role.VoicePresentation == "unspecified" && inferred is null;
+            var match = deferUnresolved ? null : voices.FirstOrDefault(voice =>
+                !reserved.Contains(voice.Id) && AttributesMatch(role, voice) &&
+                (inferred is null || string.Equals(voice.Presentation, inferred, StringComparison.OrdinalIgnoreCase)));
             if (match is null)
             {
                 var narratorId = replacements.Concat(assignments).FirstOrDefault(item => item.CharacterId == "narrator")?.VoiceId;
                 var narrator = voices.FirstOrDefault(voice => voice.Id == narratorId);
-                if (role.Id != "narrator" && narrator is not null && role.VoiceTraits.Count == 0)
+                if (role.Id != "narrator" && narrator is not null && (characterContinuity
+                    ? role.VoicePresentation == "unspecified" || !role.IsNamed && role.Importance == CharacterImportance.Minor
+                    : role.VoiceTraits.Count == 0))
                 {
                     match = narrator;
                     fallback = true;
@@ -96,7 +118,15 @@ internal static class VoiceForgeProvisioning
                     Console.WriteLine($"VoiceForge: no verified attributed match for '{role.Id}' ({string.Join(", ", role.VoiceTraits)}); designing a voice.");
                     try
                     {
-                        match = await GenerateAsync(role, root, library, Path.GetDirectoryName(Path.GetFullPath(script))!, image, workerImage, whisper);
+                        var requestRoot = root;
+                        if (characterContinuity)
+                        {
+                            var requestKey = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(briefs[role.Id]))).ToLowerInvariant();
+                            requestRoot = Path.Combine(root, "requests", requestKey[..24]);
+                            Directory.CreateDirectory(requestRoot);
+                            await WriteJsonAsync(Path.Combine(requestRoot, "casting-request.json"), new { bookId = book.Id, roles = new[] { briefs[role.Id] } });
+                        }
+                        match = await GenerateAsync(role, requestRoot, library, Path.GetDirectoryName(Path.GetFullPath(script))!, image, workerImage, whisper);
                         voices = await verifiedLibrary.LoadAsync(library);
                     }
                     catch (Exception error) when (role.Id != "narrator" && narrator is not null &&
@@ -115,6 +145,7 @@ internal static class VoiceForgeProvisioning
             replacements.Add(new CastingAssignment { CharacterId = role.Id, VoiceId = match.Id, Confidence = .8m, UsesNarratorFallback = fallback,
                 Synthesis = assignments.SingleOrDefault(item => item.CharacterId == role.Id)?.Synthesis ?? new(),
                 Rationale = fallback ? "Narrator fallback: character voice unavailable; continue chapter audio."
+                    : inferred is not null ? $"Provisional voice selected from incidental {inferred} presentation cues."
                     : "Verified speech reference and matching attributed voice; generated voices also passed a fresh Chatterbox audition. Generated attributes describe the design request." });
         }
         var replacedIds = replacements.Select(item => item.CharacterId).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -130,6 +161,9 @@ internal static class VoiceForgeProvisioning
 
     private static async Task<VoiceProfile> GenerateAsync(CharacterProfile role, string root, string library, string forgeRoot, string image, string workerImage, string whisper)
     {
+        var exhaustedPath = Path.Combine(root, "exhausted.json");
+        if (File.Exists(exhaustedPath))
+            throw new InvalidDataException($"The voice brief for '{role.Id}' exhausted its candidates; review {root}.");
         if (!File.Exists(Path.Combine(forgeRoot, "generate_candidate.py"))) throw new FileNotFoundException($"VoiceForge candidate generator missing at {forgeRoot}. Set --voiceforge to its repository.");
         if (await DockerAsync(["image", "inspect", image], true) != 0 && await DockerAsync(["build", "-f", Path.Combine(forgeRoot, "Dockerfile.design"), "-t", image, forgeRoot]) != 0) throw new IOException("VoiceForge image build failed.");
         var tools = Path.GetFullPath("tools");
@@ -169,6 +203,8 @@ internal static class VoiceForgeProvisioning
             await ImportVerifiedAsync(candidate, library, identity);
             return (await new FileSystemVoiceLibrary().LoadAsync(library)).Single(voice => voice.Id == identity);
         }
+        if (Path.GetFileName(Path.GetDirectoryName(root)) == "requests")
+            await WriteJsonAsync(exhaustedPath, new { roleId = role.Id, attempts = 3 });
         throw new InvalidDataException($"No verified voice for '{role.Id}' after three candidates. Existing casting retained. Candidates: {Path.Combine(root, "candidates")}");
     }
 

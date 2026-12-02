@@ -65,6 +65,21 @@ class AssemblyIntegrityTests(unittest.TestCase):
     def test_exact_verified_segments_pass_without_transcription(self):
         self.assertEqual(2, self.check()["verifiedSegmentCount"])
 
+    def test_float_wav_integrity_is_lossless_and_rejects_changed_audio(self):
+        import numpy as np
+        import soundfile as sf
+        first = np.full(80, .125, dtype=np.float32)
+        second = np.full(70, .25, dtype=np.float32)
+        sf.write(self.root / 'first.wav', first, 1000, subtype='FLOAT')
+        sf.write(self.root / 'second.wav', second, 1000, subtype='FLOAT')
+        audio = np.concatenate([first, np.zeros(10, dtype=np.float32), second])
+        sf.write(self.path, audio, 1000, subtype='FLOAT')
+        self.assertEqual(2, self.check()['verifiedSegmentCount'])
+        audio[-1] = np.nextafter(audio[-1], np.float32(1))
+        sf.write(self.path, audio, 1000, subtype='FLOAT')
+        with self.assertRaisesRegex(ValueError, 'PCM mismatch'):
+            self.check()
+
     def test_dropped_reordered_repeated_and_altered_audio_fail(self):
         for data in (self.first, self.second + self.silence + self.first,
                      self.first + self.silence + self.second + self.second,

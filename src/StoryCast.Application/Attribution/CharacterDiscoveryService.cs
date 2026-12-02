@@ -54,6 +54,11 @@ public sealed partial class CharacterDiscoveryService
         dispatcher. Use descriptive IDs such as guard-01 or prisoner-01 for
         unnamed speakers. Do not reuse an unnamed speaker from Known characters
         unless the text explicitly establishes that it is the same individual.
+        Resolve pronouns to whoever they refer to in the scene. Do not use a
+        pronoun such as "She" or "He" as a character label. If the prose leaves
+        a distinct speaker unnamed, label the speaker using a concrete role or
+        detail in this chapter. Base descriptions on the current chapter and
+        do not copy another character's description because they share a role.
 
         Do not create characters for places, objects, organizations, quoted
         documents, signs, memories without speech, or a normal third-person
