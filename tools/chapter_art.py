@@ -147,6 +147,7 @@ def plan_scene(book, chapter, config, bible, ollama_url):
             "required": ["id", "appearance"], "additionalProperties": False}}},
         "required": ["scene", "evidence", "characters"], "additionalProperties": False}
     errors = []
+    fallback = None
     for attempt in range(3):
         print(f"Planning {chapter} illustration with Ollama (attempt {attempt + 1}/3)", flush=True)
         response = request_json(ollama_url.rstrip("/") + "/api/generate", dict(
@@ -164,8 +165,6 @@ def plan_scene(book, chapter, config, bible, ollama_url):
             result = json.loads(response["response"])
             if not isinstance(result["scene"], str) or not 8 <= len(result["scene"]) <= 3000:
                 raise ValueError("Scene description must be 8 to 3000 characters.")
-            if not isinstance(result["evidence"], str) or len(result["evidence"]) < 8 or result["evidence"] not in excerpt:
-                raise ValueError("Evidence must be an exact quotation from the source excerpt.")
             allowed = {item["id"] for item in characters}
             selected = result["characters"]
             if not isinstance(selected, list) or len(selected) > 3 or len({item["id"] for item in selected}) != len(selected):
@@ -174,10 +173,19 @@ def plan_scene(book, chapter, config, bible, ollama_url):
                 if item["id"] not in allowed or not isinstance(item["appearance"], str) or not 5 <= len(item["appearance"]) <= 1500:
                     raise ValueError("Invalid character ID or appearance.")
             result.update(inputs=inputs, sourceExcerptCharacters=len(excerpt))
+            evidence = result.get("evidence")
+            if not isinstance(evidence, str) or len(evidence) < 8 or evidence not in excerpt:
+                fallback = result
+                raise ValueError("Evidence must be an exact quotation from the source excerpt.")
             save(path, result)
             return result
         except (ValueError, KeyError, TypeError) as error:
             errors.append(str(error))
+    if fallback is not None:
+        fallback.update(evidence=None, evidenceVerified=False)
+        print(f"Using an unverified illustration plan for {chapter}; visual review required.", flush=True)
+        save(path, fallback)
+        return fallback
     raise ValueError("Could not plan a source-grounded illustration: " + "; ".join(errors))
 
 

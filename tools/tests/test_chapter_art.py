@@ -58,13 +58,12 @@ class ChapterArtTests(unittest.TestCase):
             art.ensure_art(self.book, "chapter-001")
             self.assertEqual(5, len(requests))
 
-    def test_rejects_invented_evidence_and_foreign_characters(self):
-        for evidence, character in [("This never happened.", "adam"), ("Adam stands beside the river.", "unknown")]:
-            response = dict(response=json.dumps(dict(scene="A scene beside the river.", evidence=evidence,
-                          characters=[dict(id=character, appearance="A young traveler")])) )
-            with patch.object(art, "request_json", return_value=response):
-                with self.assertRaises(ValueError):
-                    art.ensure_art(self.book, "chapter-001")
+    def test_rejects_foreign_characters(self):
+        response = dict(response=json.dumps(dict(scene="A scene beside the river.", evidence="Adam stands beside the river.",
+                        characters=[dict(id="unknown", appearance="A young traveler")])))
+        with patch.object(art, "request_json", return_value=response):
+            with self.assertRaises(ValueError):
+                art.ensure_art(self.book, "chapter-001")
 
     def test_disabled_books_do_not_call_models(self):
         art.save(self.book / "production/illustrations.json", dict(enabled=False))
@@ -82,12 +81,23 @@ class ChapterArtTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
     def test_export_embeds_art_and_backfill_preserves_compressed_speech(self):
         audio = self.book / "chapter.wav"
-        image = self.book / "image.jpg"
-        image.write_bytes(jpeg())
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", str(audio)], check=True)
         arguments = ["export_chapter.py", str(self.book), "chapter-001", str(audio)]
-        with patch.object(sys, "argv", arguments), patch.object(art, "ensure_art", return_value=image):
+        def request(url, payload, **kwargs):
+            if url.endswith("/api/generate"):
+                return dict(response=json.dumps(dict(scene="A scene beside the river.",
+                            evidence="This never happened.", characters=[])))
+            return dict(image=base64.b64encode(jpeg()).decode())
+
+        with patch.object(sys, "argv", arguments), patch.object(art, "request_json", side_effect=request) as model:
             self.assertEqual(0, export_chapter.main())
+        self.assertEqual(3, sum(call.args[0].endswith("/api/generate") for call in model.call_args_list))
+        plan = art.load(self.book / "illustrations/plans/chapter-001.json")
+        self.assertIsNone(plan["evidence"])
+        self.assertFalse(plan["evidenceVerified"])
+        artwork = art.load(self.book / "illustrations/chapters/chapter-001.json")
+        image = self.book / artwork["image"]
+        self.assertTrue(artwork["visualReviewRequired"])
         mp3 = self.book / "output/final/chapter-001.mp3"
 
         def speech_bytes():
