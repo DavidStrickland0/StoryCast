@@ -79,6 +79,31 @@ public sealed class CharacterDiscoveryServiceTests
     }
 
     [Fact]
+    public async Task DiscoverAsync_SplitsInvalidJsonPassagesWithoutLosingSource()
+    {
+        var source = string.Concat(Enumerable.Repeat("Miller said hello.\n", 200));
+        var accepted = new List<string>();
+        var failures = 0;
+        var generator = new CallbackGenerator((_, prompt) =>
+        {
+            var text = prompt.Replace("\r\n", "\n").Split("<chapter>\n", StringSplitOptions.None)[1].Split("\n</chapter>", StringSplitOptions.None)[0];
+            if (text.Length > 1500)
+            {
+                failures++;
+                return "{\"characters\":[";
+            }
+            accepted.Add(text);
+            return "{\"characters\":[]}";
+        });
+        var chapter = new PreparedChapter { ChapterId = "chapter-004", SourcePath = "source.txt",
+            SourceSha256 = new string('a', 64), PreparationVersion = "1", SpokenText = source };
+        Assert.Empty(await new CharacterDiscoveryService(generator).DiscoverAsync(chapter, []));
+        Assert.Equal(source, string.Concat(accepted));
+        Assert.Equal(9, failures);
+        Assert.Equal(4, accepted.Count);
+    }
+
+    [Fact]
     public async Task DiscoverAsync_BoundsPassagesAndKeepsFullSourceInOrder()
     {
         var source = string.Concat(Enumerable.Repeat("Miller said hello.\n", 1000));
@@ -269,6 +294,27 @@ public sealed class CharacterDiscoveryServiceTests
         Assert.Equal(1, generator.Calls);
     }
 
+    /// <summary>Polluted aliases and proposed IDs cannot override canonical speaker names.</summary>
+    [Theory]
+    [InlineData("aoi")]
+    [InlineData("roxanne")]
+    public async Task DiscoverAsync_CanonicalNamesPreventAliasIdCollisions(string proposedId)
+    {
+        var first = new { id = "aoi", displayName = "Aoi", aliases = Array.Empty<string>(),
+            description = "Dragon", voiceTraits = Array.Empty<string>(), voicePresentation = "unspecified",
+            isNamed = true, importance = "minor", isNarrator = false };
+        var second = first with { id = proposedId, displayName = "Roxanne", isNarrator = true };
+        var generator = new StubStructuredTextGenerator(JsonSerializer.Serialize(new { characters = new[] { first, second } }));
+        CharacterProfile[] known = [
+            new() { Id = "aoi", DisplayName = "Aoi", Aliases = ["Roxanne"], IsNamed = true },
+            new() { Id = "roxanne", DisplayName = "Roxanne", IsNamed = true }];
+        var result = await new CharacterDiscoveryService(generator).DiscoverAsync(CreateChapter(), known);
+        Assert.Equal(2, result.Count);
+        Assert.Contains(result, profile => profile.Id == "aoi" && profile.DisplayName == "Aoi");
+        Assert.Contains(result, profile => profile.Id == "roxanne" && profile.DisplayName == "Roxanne");
+        Assert.Equal(1, generator.Calls);
+    }
+
     /// <summary>Shared generic names do not prevent discovery of a chapter-local copy.</summary>
     [Theory]
     [InlineData(false)]
@@ -312,22 +358,21 @@ public sealed class CharacterDiscoveryServiceTests
         Assert.True(profile.IsNamed);
     }
 
-    /// <summary>Conflicting duplicates receive a corrective request.</summary>
+    /// <summary>Repeated IDs match one identity even when model metadata disagrees.</summary>
     [Fact]
-    public async Task DiscoverAsync_CorrectsConflictingDuplicateIds()
+    public async Task DiscoverAsync_MatchesRepeatedIdsWithConflictingMetadata()
     {
         var first = new { id = "news-presenter-01", displayName = "News presenter", aliases = Array.Empty<string>(),
             description = "Presents the news.", voiceTraits = Array.Empty<string>(), voicePresentation = "male",
             isNamed = false, importance = "minor", isNarrator = false };
         var second = first with { voicePresentation = "female" };
         var generator = new StubStructuredTextGenerator(
-            JsonSerializer.Serialize(new { characters = new[] { first, second } }),
-            JsonSerializer.Serialize(new { characters = new[] { first, second with { id = "news-presenter-02" } } }));
+            JsonSerializer.Serialize(new { characters = new[] { first, second } }));
         var result = await new CharacterDiscoveryService(generator).DiscoverAsync(CreateChapter(), []);
-        Assert.Equal(2, result.Count);
-        Assert.Equal(2, generator.Calls);
-        Assert.Contains("duplicate ID", generator.UserPrompt);
-        Assert.NotEqual(result[0].Id, result[1].Id);
+        var profile = Assert.Single(result);
+        Assert.Equal("chapter-001-news-presenter-01", profile.Id);
+        Assert.Equal("unspecified", profile.VoicePresentation);
+        Assert.Equal(1, generator.Calls);
     }
 
     /// <summary>

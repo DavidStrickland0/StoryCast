@@ -242,10 +242,13 @@ public sealed partial class CharacterDiscoveryService
                     "\nReturn a complete corrected character list. Use each ID once. " +
                     "Merge repeated entries for the same speaker; use distinct IDs for distinct speakers.";
             }
-            catch (HttpRequestException exception) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested &&
+                (exception is HttpRequestException ||
+                 exception is InvalidDataException { InnerException: JsonException }))
             {
-                Console.WriteLine($"Character discovery transport attempt {attempt}/3: {exception.Message}");
-                if (exception.Message.Contains("token repeat limit reached", StringComparison.OrdinalIgnoreCase) &&
+                Console.WriteLine($"Character discovery recovery attempt {attempt}/3: {exception.Message}");
+                if ((exception is InvalidDataException ||
+                     exception.Message.Contains("token repeat limit reached", StringComparison.OrdinalIgnoreCase)) &&
                     chapter.SpokenText.Length > 1500)
                 {
                     // Do not submit the same failed passage repeatedly. Reduce its
@@ -253,7 +256,7 @@ public sealed partial class CharacterDiscoveryService
                     var midpoint = chapter.SpokenText.Length / 2;
                     var boundary = chapter.SpokenText.LastIndexOf('\n', midpoint - 1, midpoint);
                     if (boundary >= midpoint / 2) midpoint = boundary + 1;
-                    Console.WriteLine($"Character discovery repetition recovery: splitting {chapter.SpokenText.Length} source characters into smaller passages.");
+                    Console.WriteLine($"Character discovery passage recovery: splitting {chapter.SpokenText.Length} source characters into smaller passages.");
                     var combined = new Dictionary<string, CharacterProfile>(StringComparer.OrdinalIgnoreCase);
                     var registry = knownCharacters.ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
                     foreach (var (start, length) in new[] { (0, midpoint), (midpoint, chapter.SpokenText.Length - midpoint) })
@@ -272,6 +275,8 @@ public sealed partial class CharacterDiscoveryService
                     }
                     return combined.Values.ToArray();
                 }
+                if (exception is InvalidDataException)
+                    throw;
                 if (exception.Message.Contains("token repeat limit reached", StringComparison.OrdinalIgnoreCase))
                     throw new IOException("Character discovery still hit repetition after bounded sampling and passage recovery; chapter progress is preserved. " + exception.Message, exception);
                 if (attempt == 3)
@@ -351,6 +356,17 @@ public sealed partial class CharacterDiscoveryService
                 knownById.TryGetValue(
                     candidateId,
                     out var existing);
+            // Canonical names outrank generated IDs and aliases. Saved aliases
+            // can overlap another character's name; never let that redirect a
+            // clearly named speaker into the wrong existing identity.
+            var canonicalMatches = knownCharacters.Where(character => character.IsNamed &&
+                string.Equals(character.DisplayName.Trim(), candidate.DisplayName.Trim(),
+                    StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (canonicalMatches.Length == 1)
+            {
+                existing = canonicalMatches[0];
+                hasExistingCharacter = true;
+            }
             var explicitChatHandle = labeledNames.Contains(candidate.DisplayName.Trim());
             if (explicitChatHandle)
             {
@@ -419,43 +435,24 @@ public sealed partial class CharacterDiscoveryService
             if (!returnedIds.Add(normalizedId))
             {
                 var previous = profiles.Single(profile => string.Equals(profile.Id, normalizedId, StringComparison.OrdinalIgnoreCase));
-                var sameKnownIdentity = hasExistingCharacter && existing!.IsNamed && previous.IsNamed &&
-                    existing.Aliases.Append(existing.DisplayName).Any(name =>
-                        string.Equals(name.Trim(), previous.DisplayName.Trim(), StringComparison.OrdinalIgnoreCase)) &&
-                    existing.Aliases.Append(existing.DisplayName).Any(name =>
-                        string.Equals(name.Trim(), candidate.DisplayName.Trim(), StringComparison.OrdinalIgnoreCase));
-                if ((sameKnownIdentity || (isNamed && previous.IsNamed &&
-                        previous.DisplayName.Equals(candidate.DisplayName.Trim(), StringComparison.OrdinalIgnoreCase))) &&
-                    (sameKnownIdentity || previous.IsNarrator == candidate.IsNarrator) &&
-                    (previous.VoicePresentation == presentation || previous.VoicePresentation == "unspecified" || presentation == "unspecified"))
+                // Identity resolution already selected this ID. Repeated model
+                // entries are observations of that identity, not new speakers.
+                // Let the evidence verifier settle conflicting presentation claims.
+                var mergedPresentation = previous.VoicePresentation == "unspecified" ? presentation :
+                    presentation == "unspecified" || previous.VoicePresentation == presentation
+                        ? previous.VoicePresentation : "unspecified";
+                profiles[profiles.IndexOf(previous)] = new CharacterProfile
                 {
-                    // Known aliases and compatible repeated named speakers refer
-                    // to one identity. Preserve an established narrator flag.
-                    profiles[profiles.IndexOf(previous)] = new CharacterProfile
-                    {
-                        Id = previous.Id, DisplayName = previous.DisplayName,
-                        Aliases = NormalizeValues(previous.Aliases.Concat(candidate.Aliases).ToArray()),
-                        Description = previous.Description,
-                        VoiceTraits = NormalizeVoiceTraits(previous.VoiceTraits.Concat(candidate.VoiceTraits).ToArray()),
-                        VoicePresentation = previous.VoicePresentation == "unspecified" ? presentation : previous.VoicePresentation,
-                        IsNamed = true, IsNarrator = sameKnownIdentity ? existing!.IsNarrator : previous.IsNarrator,
-                        Importance = previous.Importance > importance ? previous.Importance : importance
-                    };
-                    continue;
-                }
-                if (previous.DisplayName == candidate.DisplayName.Trim() &&
-                    previous.Description == candidate.Description.Trim() &&
-                    previous.IsNamed == isNamed && previous.Importance == importance &&
-                    previous.IsNarrator == candidate.IsNarrator &&
-                    previous.VoicePresentation == presentation &&
-                    previous.Aliases.SequenceEqual(NormalizeValues(candidate.Aliases)) &&
-                    previous.VoiceTraits.SequenceEqual(NormalizeVoiceTraits(candidate.VoiceTraits)))
-                {
-                    continue;
-                }
-                throw new InvalidDataException(
-                    $"Character discovery returned duplicate ID " +
-                    $"'{normalizedId}'.");
+                    Id = previous.Id, DisplayName = previous.DisplayName,
+                    Aliases = NormalizeValues(previous.Aliases.Concat(candidate.Aliases).ToArray()),
+                    Description = previous.Description,
+                    VoiceTraits = NormalizeVoiceTraits(previous.VoiceTraits.Concat(candidate.VoiceTraits).ToArray()),
+                    VoicePresentation = mergedPresentation,
+                    IsNamed = previous.IsNamed || isNamed,
+                    IsNarrator = hasExistingCharacter ? existing!.IsNarrator : previous.IsNarrator || candidate.IsNarrator,
+                    Importance = previous.Importance > importance ? previous.Importance : importance
+                };
+                continue;
             }
 
             profiles.Add(

@@ -1458,6 +1458,21 @@ def optional_ambience(report, run_manifest_path, mastered_audio, action):
     return audio
 
 
+def load_synthesis_checkpoint(path):
+    """Archive a corrupt initial checkpoint only when no audio could be lost."""
+    if not path.is_file():
+        return None
+    try:
+        return load_json(path).get('segments', [])
+    except json.JSONDecodeError as error:
+        if any(p.suffix.lower() in ('.wav', '.flac', '.mp3') for p in path.parent.rglob('*') if p.is_file()):
+            raise ValueError(f'Corrupt synthesis checkpoint has saved audio; preserving it for recovery: {path}') from error
+        backup = path.with_name(path.name + '.corrupt-' + uuid.uuid4().hex + '.bak')
+        path.replace(backup)
+        print(f'Archived corrupt initial synthesis checkpoint: {backup}. No saved audio; preparing a fresh checkpoint.', flush=True)
+        return None
+
+
 def main() -> int:
     args = parse_args()
     if args.remix and args.resume_run_directory is None:
@@ -1642,7 +1657,7 @@ def main() -> int:
     try:
         current_stage = "audio text preparation"
         checkpoint = chapter_directory / "chapter.json"
-        checkpoint_segments = load_json(checkpoint).get("segments", []) if is_resume and checkpoint.is_file() else None
+        checkpoint_segments = load_synthesis_checkpoint(checkpoint) if is_resume else None
         prepare_chapter(book, args.chapter, args.audio_preparation_model or args.rewrite_model, args.ollama_url,
                         checkpoint_segments=checkpoint_segments)
         current_stage = "synthesis"

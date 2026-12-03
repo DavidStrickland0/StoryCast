@@ -21,6 +21,33 @@ sys.path.insert(
 import produce_chapter
 
 
+class InitialCheckpointRecoveryTests(unittest.TestCase):
+    def test_corrupt_empty_run_is_archived_without_losing_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'chapter.json'
+            damaged = b'\x00' * 233
+            path.write_bytes(damaged)
+            self.assertIsNone(produce_chapter.load_synthesis_checkpoint(path))
+            self.assertFalse(path.exists())
+            self.assertEqual(damaged, next(path.parent.glob('chapter.json.corrupt-*.bak')).read_bytes())
+
+    def test_saved_audio_prevents_automatic_checkpoint_reset(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'chapter.json'
+            path.write_bytes(b'\x00')
+            (path.parent / 'segment.wav').write_bytes(b'saved audio')
+            with self.assertRaisesRegex(ValueError, 'saved audio'):
+                produce_chapter.load_synthesis_checkpoint(path)
+            self.assertEqual(b'\x00', path.read_bytes())
+            self.assertFalse(list(path.parent.glob('*.bak')))
+
+    def test_valid_checkpoint_is_reused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'chapter.json'
+            path.write_text(json.dumps(dict(segments=[dict(index=1)])))
+            self.assertEqual([dict(index=1)], produce_chapter.load_synthesis_checkpoint(path))
+
+
 class OptionalAmbienceTests(unittest.TestCase):
     def test_ambience_cannot_add_or_clear_narration_review(self):
         with tempfile.TemporaryDirectory() as temporary:

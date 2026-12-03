@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import gc
 import hashlib
 import json
+import os
 import re
 import sys
 import traceback
@@ -179,6 +180,8 @@ def write_json_atomic(
             ensure_ascii=False,
         )
         stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
 
     temporary_path.replace(path)
 
