@@ -37,10 +37,7 @@ internal static class ProductionCommands
 
             var scriptPath = Path.GetFullPath(
                 GetOptionValue(args, "--script") ??
-                Path.Combine(
-                    Directory.GetCurrentDirectory(),
-                    "tools",
-                    "produce_chapter.py"));
+                DockerWorkerRuntime.ResolveToolPath("produce_chapter.py"));
 
             var whisperModel =
                 GetOptionValue(

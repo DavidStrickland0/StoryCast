@@ -17,6 +17,28 @@ internal sealed class DockerWorkerRuntime
     private readonly string image;
     private readonly string modelsVolume;
 
+    internal static string ResolveToolPath(string fileName)
+    {
+        var localPath = Path.Combine(Directory.GetCurrentDirectory(), "tools", fileName);
+        if (File.Exists(localPath))
+        {
+            return localPath;
+        }
+
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory);
+             directory is not null;
+             directory = directory.Parent)
+        {
+            var candidate = Path.Combine(directory.FullName, "tools", fileName);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return localPath;
+    }
+
     /// <summary>
     /// Initializes a Docker-backed Python worker runtime.
     /// </summary>

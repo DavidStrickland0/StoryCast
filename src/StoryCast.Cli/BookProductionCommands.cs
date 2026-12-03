@@ -47,28 +47,19 @@ internal static class BookProductionCommands
 
             var scriptPath = Path.GetFullPath(
                 GetOptionValue(args, "--script") ??
-                Path.Combine(
-                    Directory.GetCurrentDirectory(),
-                    "tools",
-                    "produce_chapter.py"));
+                DockerWorkerRuntime.ResolveToolPath("produce_chapter.py"));
 
             var assemblyScriptPath = Path.GetFullPath(
                 GetOptionValue(
                     args,
                     "--book-assembly-script") ??
-                Path.Combine(
-                    Directory.GetCurrentDirectory(),
-                    "tools",
-                    "assemble_book.py"));
+                DockerWorkerRuntime.ResolveToolPath("assemble_book.py"));
 
             var verificationScriptPath = Path.GetFullPath(
                 GetOptionValue(
                     args,
                     "--book-verification-script") ??
-                Path.Combine(
-                    Directory.GetCurrentDirectory(),
-                    "tools",
-                    "verify_book.py"));
+                DockerWorkerRuntime.ResolveToolPath("verify_book.py"));
 
             var chapterPauseText =
                 GetOptionValue(
